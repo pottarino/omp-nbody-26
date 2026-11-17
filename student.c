@@ -7,6 +7,7 @@ double student_nbody(unsigned nbodies, double (*pos)[3], double cut2,
                      double (*forces)[3])
 {
     double ene = 0.0;
+    #pragma omp parallel for reduction(+:forces[:nbodies][:3]) reduction(+:ene) schedule(dynamic, 64)
     for (unsigned i = 0; i < nbodies; ++i) {
         for (unsigned j = i + 1; j < nbodies; ++j) {
             double rij[3], d2 = 0.0;
