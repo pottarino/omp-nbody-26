@@ -4,7 +4,7 @@
 #include <omp.h>
 
 /*
- * Griglia di celle + vettorizzazione (SIMD).
+ * Griglia di celle  + vettorizzazione (SIMD).
  *
  * Differenze rispetto alla versione con celle di lato = cutoff:
  *  1. celle più piccole (lato = cutoff / SUB, con SUB da 1 a 4 scelto in base
