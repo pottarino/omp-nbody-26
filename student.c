@@ -176,7 +176,7 @@ double student_nbody(unsigned nbodies, double (*pos)[3], double cut2,
     /* 4. Calcolo delle forze (anche queste in array separati) */
     double *FX = calloc(n, sizeof *FX), *FY = calloc(n, sizeof *FY), *FZ = calloc(n, sizeof *FZ);
 
-    double ene = force_kernel(n, cell_s, nc, R, side, cut2, start, X, Y, Z, FX, FY, FZ);
+    double ene = force_kernel(n,  cell_s, nc, R, side, cut2, start, X, Y, Z, FX, FY, FZ);
 
     /* 5. Forze riportate all'indice originale: ogni q scrive in una riga diversa
           (id è una permutazione), quindi nessuna race e si può fare in parallelo */
