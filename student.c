@@ -2,6 +2,9 @@
 #include <math.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/resource.h>
 #include <omp.h>
 
 /* =================== DEBUG/PROFILING — RIMUOVERE PRIMA DI CONSEGNARE =================== */
@@ -28,6 +31,53 @@ static void dbg_print_isa(void)
 #endif
         "\n");
 }
+
+/* Stampa una riga di un file se esiste, altrimenti "n/d". Nessun comando esterno,
+   solo lettura di file che il kernel espone a qualunque processo senza permessi speciali. */
+static void dbg_cat_oneline(const char *label, const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) { fprintf(stdout, "[debug] %s: n/d (%s non leggibile)\n", label, path); return; }
+    char buf[256] = {0};
+    if (fgets(buf, sizeof buf, f)) {
+        buf[strcspn(buf, "\n")] = 0;
+        fprintf(stdout, "[debug] %s: %s\n", label, buf);
+    } else {
+        fprintf(stdout, "[debug] %s: (vuoto)\n", label);
+    }
+    fclose(f);
+}
+
+static void dbg_print_env(void)
+{
+    static int done = 0;
+    if (done) return;
+    done = 1;
+    fprintf(stdout, "[debug] sysconf(_SC_NPROCESSORS_ONLN)=%ld omp_get_num_procs()=%d\n",
+            (long)sysconf(_SC_NPROCESSORS_ONLN), omp_get_num_procs());
+
+    /* affinità CPU effettiva del processo (da /proc, non serve nessun permesso) */
+    FILE *f = fopen("/proc/self/status", "r");
+    if (f) {
+        char line[256];
+        int found = 0;
+        while (fgets(line, sizeof line, f)) {
+            if (strncmp(line, "Cpus_allowed_list:", 18) == 0) {
+                line[strcspn(line, "\n")] = 0;
+                fprintf(stdout, "[debug] /proc/self/status %s\n", line);
+                found = 1;
+                break;
+            }
+        }
+        if (!found) fprintf(stdout, "[debug] Cpus_allowed_list: n/d\n");
+        fclose(f);
+    }
+
+    /* limiti cgroup, se presenti (v2 unificato, poi fallback v1) */
+    dbg_cat_oneline("cgroup v2 cpu.max", "/sys/fs/cgroup/cpu.max");
+    dbg_cat_oneline("cgroup v1 cfs_quota_us", "/sys/fs/cgroup/cpu/cpu.cfs_quota_us");
+    dbg_cat_oneline("cgroup v1 cfs_period_us", "/sys/fs/cgroup/cpu/cpu.cfs_period_us");
+}
 /* ========================================================================================== */
 
 /*
@@ -51,7 +101,9 @@ double student_nbody(unsigned nbodies, double (*pos)[3], double cut2,
     const unsigned n = nbodies;
     const double cut = sqrt(cut2);
     dbg_print_isa();                             /* DEBUG: rimuovere */
+    dbg_print_env();                              /* DEBUG: rimuovere */
     double dbg_t0 = omp_get_wtime();              /* DEBUG: rimuovere */
+    struct rusage dbg_ru0; getrusage(RUSAGE_SELF, &dbg_ru0);   /* DEBUG: rimuovere */
 
     /* 1. Confini del dominio, in parallelo: ogni thread trova minimo e massimo
           della sua parte, poi OpenMP combina i risultati (reduction min/max). */
@@ -209,12 +261,16 @@ double student_nbody(unsigned nbodies, double (*pos)[3], double cut2,
 
     /* DEBUG: rimuovere da qui... */
     double dbg_t5 = omp_get_wtime();
+    struct rusage dbg_ru1; getrusage(RUSAGE_SELF, &dbg_ru1);
     fprintf(stdout,
         "[debug] n=%u D=%.1f SUB=%d R=%d ncells=%d candidati=%llu veri=%llu efficienza=%.1f%% nthreads=%d\n",
         n, D, SUB, R, ncells, dbg_cand, dbg_true, 100.0 * dbg_true / dbg_cand, omp_get_max_threads());
     fprintf(stdout,
         "[debug] bbox=%.3fms cellsize=%.3fms assign+count+sort=%.3fms kernel=%.3fms scatter=%.3fms totale=%.3fms\n",
         (dbg_t1-dbg_t0)*1e3, (dbg_t2-dbg_t1)*1e3, (dbg_t3-dbg_t2)*1e3, (dbg_t4-dbg_t3)*1e3, (dbg_t5-dbg_t4)*1e3, (dbg_t5-dbg_t0)*1e3);
+    fprintf(stdout,
+        "[debug] context switch durante la funzione: volontari=%ld involontari=%ld (involontari>0 = il processo e' stato cacciato dalla CPU da qualcun altro)\n",
+        dbg_ru1.ru_nvcsw - dbg_ru0.ru_nvcsw, dbg_ru1.ru_nivcsw - dbg_ru0.ru_nivcsw);
     fflush(stdout);
     /* ...a qui */
 
