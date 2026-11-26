@@ -1,7 +1,34 @@
 #include "student.h"
 #include <math.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <omp.h>
+
+/* =================== DEBUG/PROFILING — RIMUOVERE PRIMA DI CONSEGNARE =================== */
+static void dbg_print_isa(void)
+{
+    static int done = 0;
+    if (done) return;
+    done = 1;
+    fprintf(stdout, "[debug] ISA compilata: "
+#if defined(__AVX512F__)
+        "AVX512F "
+#endif
+#if defined(__AVX512VL__)
+        "AVX512VL "
+#endif
+#if defined(__AVX2__)
+        "AVX2 "
+#endif
+#if defined(__FMA__)
+        "FMA "
+#endif
+#if !defined(__AVX2__) && !defined(__AVX512F__)
+        "(nessuna AVX rilevata) "
+#endif
+        "\n");
+}
+/* ========================================================================================== */
 
 /*
  * Griglia di celle  + vettorizzazione (SIMD).
@@ -23,6 +50,8 @@ double student_nbody(unsigned nbodies, double (*pos)[3], double cut2,
 {
     const unsigned n = nbodies;
     const double cut = sqrt(cut2);
+    dbg_print_isa();                             /* DEBUG: rimuovere */
+    double dbg_t0 = omp_get_wtime();              /* DEBUG: rimuovere */
 
     /* 1. Confini del dominio, in parallelo: ogni thread trova minimo e massimo
           della sua parte, poi OpenMP combina i risultati (reduction min/max). */
@@ -36,6 +65,7 @@ double student_nbody(unsigned nbodies, double (*pos)[3], double cut2,
         }
     }
 
+    double dbg_t1 = omp_get_wtime();               /* DEBUG: rimuovere */
     /* Scelta della dimensione delle celle in base alla densità:
        D = numero medio di corpi in un cubo di lato pari al cutoff.
        Dati densi -> celle piccole (meno candidati inutili);
@@ -78,6 +108,7 @@ double student_nbody(unsigned nbodies, double (*pos)[3], double cut2,
     for (unsigned i = 0; i < n; ++i) start[cell_of[i] + 1]++;
     for (int c = 0; c < ncells; ++c) start[c + 1] += start[c];
 
+    double dbg_t2 = omp_get_wtime();               /* DEBUG: rimuovere */
     /* 3. Riordino cella per cella, in array separati X, Y, Z */
     double *X = malloc(n * sizeof *X), *Y = malloc(n * sizeof *Y), *Z = malloc(n * sizeof *Z);
     unsigned *id = malloc(n * sizeof *id);
@@ -91,11 +122,13 @@ double student_nbody(unsigned nbodies, double (*pos)[3], double cut2,
         cell_s[q] = cell_of[i];
     }
 
+    double dbg_t3 = omp_get_wtime();               /* DEBUG: rimuovere */
     /* 4. Calcolo delle forze (anche queste in array separati) */
     double *FX = calloc(n, sizeof *FX), *FY = calloc(n, sizeof *FY), *FZ = calloc(n, sizeof *FZ);
     double ene = 0.0;
+    unsigned long long dbg_cand = 0, dbg_true = 0;  /* DEBUG: rimuovere */
 
-    #pragma omp parallel for reduction(+:ene) reduction(+:FX[:n], FY[:n], FZ[:n]) schedule(dynamic, 32)
+    #pragma omp parallel for reduction(+:ene) reduction(+:FX[:n], FY[:n], FZ[:n]) reduction(+:dbg_cand,dbg_true) schedule(dynamic, 32)
     for (unsigned i = 0; i < n; ++i) {
         const int c  = cell_s[i];
         const int cz = c % nc[2];
@@ -125,8 +158,11 @@ double student_nbody(unsigned nbodies, double (*pos)[3], double cut2,
                 if (rem < 0.0) continue;
 
                 /* Quante celle servono lungo z, dato lo spazio rimasto */
-                int oz = (int)(sqrt(rem) / side) + 1;
-                if (oz > R) oz = R;
+                int oz = R;
+                if (R > 1) {
+                    oz = (int)(sqrt(rem) / side) + 1;
+                    if (oz > R) oz = R;
+                }
                 int z0 = (ox == 0 && oy == 0) ? cz : cz - oz;
                 int z1 = cz + oz;
                 if (z0 < 0) z0 = 0;
@@ -137,13 +173,15 @@ double student_nbody(unsigned nbodies, double (*pos)[3], double cut2,
                 unsigned j0 = (unsigned)start[base + z0];
                 const unsigned j1 = (unsigned)start[base + z1 + 1];
                 if (ox == 0 && oy == 0) j0 = i + 1;   /* colonna propria: solo j dopo i */
+                dbg_cand += (j1 > j0) ? (j1 - j0) : 0;   /* DEBUG: rimuovere */
 
                 /* Ciclo interno senza if: le coppie fuori dal cutoff contribuiscono 0 */
-                #pragma omp simd reduction(+:fxi, fyi, fzi, ei)
+                #pragma omp simd reduction(+:fxi, fyi, fzi, ei, dbg_true)
                 for (unsigned j = j0; j < j1; ++j) {
                     const double dx = xi - xs[j], dy = yi - ys[j], dz = zi - zs[j];
                     const double d2 = dx * dx + dy * dy + dz * dz;
                     const int in = d2 <= cut2;
+                    dbg_true += in ? 1 : 0;                  /* DEBUG: rimuovere */
                     const double r2 = in ? d2 : 1.0;
                     double rinv = 1.0f / sqrtf((float)r2);              /* 1/d, stima in float */
                     rinv = rinv * (1.5 - 0.5 * r2 * rinv * rinv);       /* correzione di Newton */
@@ -159,6 +197,7 @@ double student_nbody(unsigned nbodies, double (*pos)[3], double cut2,
         ene += ei;
     }
 
+    double dbg_t4 = omp_get_wtime();               /* DEBUG: rimuovere */
     /* 5. Forze riportate all'indice originale: ogni q scrive in una riga diversa
           (id è una permutazione), quindi nessuna race e si può fare in parallelo */
     #pragma omp parallel for schedule(static)
@@ -167,6 +206,17 @@ double student_nbody(unsigned nbodies, double (*pos)[3], double cut2,
         forces[id[q]][1] = FY[q];
         forces[id[q]][2] = FZ[q];
     }
+
+    /* DEBUG: rimuovere da qui... */
+    double dbg_t5 = omp_get_wtime();
+    fprintf(stdout,
+        "[debug] n=%u D=%.1f SUB=%d R=%d ncells=%d candidati=%llu veri=%llu efficienza=%.1f%% nthreads=%d\n",
+        n, D, SUB, R, ncells, dbg_cand, dbg_true, 100.0 * dbg_true / dbg_cand, omp_get_max_threads());
+    fprintf(stdout,
+        "[debug] bbox=%.3fms cellsize=%.3fms assign+count+sort=%.3fms kernel=%.3fms scatter=%.3fms totale=%.3fms\n",
+        (dbg_t1-dbg_t0)*1e3, (dbg_t2-dbg_t1)*1e3, (dbg_t3-dbg_t2)*1e3, (dbg_t4-dbg_t3)*1e3, (dbg_t5-dbg_t4)*1e3, (dbg_t5-dbg_t0)*1e3);
+    fflush(stdout);
+    /* ...a qui */
 
     free(cell_of); free(start); free(X); free(Y); free(Z);
     free(id); free(cell_s); free(next); free(FX); free(FY); free(FZ);
