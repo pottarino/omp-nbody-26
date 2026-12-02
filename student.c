@@ -15,6 +15,12 @@
  *     forza = (forza come se il reticolo fosse pieno) - (contributi dei posti vuoti).
  *
  * student_nbody (in fondo) prova il percorso 2 e, se l'input non è adatto, usa il percorso 1.
+ *
+ * UNA SOLA REGIONE PARALLELA PER PERCORSO: la preparazione (confini, celle, rilevamento
+ * del reticolo, tabelle) è seriale, perché è breve e con 4 thread non accelerava (misurato).
+ * In parallelo c'è solo il calcolo pesante. Su un nodo condiviso un thread può essere
+ * sospeso per qualche millisecondo e a ogni barriera tutti gli altri lo aspettano:
+ * meno barriere = tempi molto più stabili.
  */
 
 /* ======================================================================
@@ -46,8 +52,7 @@ static double nbody_celle(unsigned n, double (*pos)[3], double raggio2, double (
     /* --- Passo 3: cella di ogni corpo e riordino cella per cella (counting sort) --- */
     int *cella_di = malloc(n * sizeof *cella_di);                           /* malloc = chiede memoria (non azzerata): cella di ogni corpo, ordine del file */
     int *inizio = calloc(ncelle + 1, sizeof *inizio);                       /* calloc = chiede memoria già azzerata: inizio[c] = dove inizia la cella c */
-    #pragma omp parallel for schedule(static)
-    for (unsigned i = 0; i < n; ++i) {                                      /* ogni corpo è indipendente */
+    for (unsigned i = 0; i < n; ++i) {                                      /* seriale: è breve */
         int cx = (int)((pos[i][0] - minimo[0]) / lato), cy = (int)((pos[i][1] - minimo[1]) / lato); /* (int) tronca la parte decimale: indice della cella su x e y */
         int cz = (int)((pos[i][2] - minimo[2]) / lato);
         cella_di[i] = (cx * ncelle_asse[1] + cy) * ncelle_asse[2] + cz;     /* celle numerate per x, poi y, poi z */
@@ -58,14 +63,13 @@ static double nbody_celle(unsigned n, double (*pos)[3], double raggio2, double (
     double *X = malloc(n * sizeof *X), *Y = malloc(n * sizeof *Y), *Z = malloc(n * sizeof *Z);
     unsigned *originale = malloc(n * sizeof *originale);                    /* originale[q] = indice nel file del corpo q */
     int *cella_ord = malloc(n * sizeof *cella_ord);                         /* cella del corpo q (ordine riordinato) */
-    #pragma omp parallel for schedule(static)
-    for (unsigned i = 0; i < n; ++i) {                                      /* posto finale = inizio cella + rango: corpi indipendenti */
+    for (unsigned i = 0; i < n; ++i) {                                      /* posto finale = inizio cella + rango */
         const int q = inizio[cella_di[i]] + rango[i];                       /* stesso ordine del riordino seriale */
         X[q] = pos[i][0]; Y[q] = pos[i][1]; Z[q] = pos[i][2];               /* coordinate in array separati (per il SIMD) */
         originale[q] = i; cella_ord[q] = cella_di[i];
     }
 
-    /* --- Passo 4: forze. Ogni thread ha una copia privata di FX/FY/FZ (reduction) --- */
+    /* --- Passo 4: forze, l'unica regione parallela. Ogni thread ha una copia privata di FX/FY/FZ (reduction) --- */
     double *FX = calloc(n, sizeof *FX), *FY = calloc(n, sizeof *FY), *FZ = calloc(n, sizeof *FZ);
     double energia = 0.0;
     #pragma omp parallel for reduction(+:energia) reduction(+:FX[:n], FY[:n], FZ[:n]) schedule(dynamic, 32)
@@ -113,8 +117,7 @@ static double nbody_celle(unsigned n, double (*pos)[3], double raggio2, double (
         energia += ei;
     }
 
-    /* --- Passo 5: forze riportate all'indice originale (id è una permutazione: nessuna race) --- */
-    #pragma omp parallel for schedule(static)
+    /* --- Passo 5: forze riportate all'indice originale (seriale: è breve) --- */
     for (unsigned q = 0; q < n; ++q) {
         forze[originale[q]][0] = FX[q]; forze[originale[q]][1] = FY[q]; forze[originale[q]][2] = FZ[q];
     }
@@ -175,61 +178,45 @@ static int rileva_reticolo(unsigned n, double (*pos)[3], double raggio2, reticol
         ret->passo[k] = passo_stimato;
     }
 
-    /* 3-6. Un'unica regione parallela (un solo risveglio dei thread invece di cinque):
-          verifica della griglia + parità, dimensioni, mappa posto -> corpo, doppioni. */
-    const double raggio = sqrt(raggio2);
-    double nposti = 0.0;
+    /* 3-6. Seriale: verifica della griglia + parità, dimensioni, mappa posto -> corpo, doppioni. */
+    const double raggio = sqrt(raggio2);                                    /* sqrt = radice quadrata */
     int fuori_griglia = 0, indice_max[3] = {0, 0, 0}, misto = 0, doppi = 0, scarta = 0;
-    int posti1 = 0, posti2 = 0;
     {   /* parità del corpo 0, calcolata prima per controllare la parità nello stesso ciclo del passo 3 */
         int somma = 0;
-        for (int k = 0; k < 3; ++k) somma += (int)nearbyint((pos[0][k] - minimo[k]) / ret->passo[k]); /* nearbyint = arrotonda all'intero più vicino */
+        for (int k = 0; k < 3; ++k) somma += (int)nearbyint((pos[0][k] - minimo[k]) / ret->passo[k]);  /* nearbyint = arrotonda all'intero più vicino */
         ret->parita = somma & 1;                                            /* & 1 = ultimo bit: 0 se pari, 1 se dispari */
     }
     ret->sito = malloc(3 * (size_t)n * sizeof *ret->sito);                  /* size_t = tipo intero per le dimensioni di memoria (evita overflow di 3 * n) */
-    #pragma omp parallel
-    {
-        /* 3. Coordinata = minimo + passo * intero; insieme, parità comune (facce centrate) */
-        #pragma omp for reduction(|:fuori_griglia, misto) reduction(max:indice_max[:3]) schedule(static)
-        for (unsigned i = 0; i < n; ++i) {
-            int somma = 0;
-            for (int k = 0; k < 3; ++k) {
-                const double q = (pos[i][k] - minimo[k]) / ret->passo[k], r = nearbyint(q); /* q = posizione in passi; nearbyint = intero più vicino */
-                if (fabs(q - r) > 1e-6) fuori_griglia = 1;                  /* fabs = valore assoluto di un double: corpo fuori griglia */
-                ret->sito[3 * i + k] = (int)r;
-                if ((int)r > indice_max[k]) indice_max[k] = (int)r;
-                somma += (int)r;
-            }
-            misto |= (somma & 1) != ret->parita;                            /* |= : OR; misto diventa 1 se almeno un corpo ha parità diversa */
-        }
 
-        /* 4. Dimensioni ragionevoli: griglia non enorme rispetto ai corpi, tabella piccola */
-        #pragma omp single
-        {
-            for (int k = 0; k < 3; ++k) ret->posti[k] = indice_max[k] + 1;
-            nposti = (double)ret->posti[0] * ret->posti[1] * ret->posti[2];
-            double nvoci = 1.0;
-            for (int k = 0; k < 3; ++k) nvoci *= 2.0 * floor(raggio / ret->passo[k]) + 1.0; /* floor = arrotonda per difetto: voci della tabella per asse */
-            posti1 = ret->posti[1]; posti2 = ret->posti[2];
-            if (fuori_griglia || nposti > 8.0 * n || nvoci > 2e5) scarta = 1;
-            else ret->occupante = malloc((size_t)nposti * sizeof *ret->occupante);
-        }                                                                   /* barriera implicita: tutti vedono scarta */
-
-        if (!scarta) {
-            /* 6. Mappa posto -> corpo. Scrittura atomica (niente race se due corpi coincidono),
-                  poi verifica che ogni corpo abbia "vinto" il proprio posto. */
-            #pragma omp for schedule(static)
-            for (long p = 0; p < (long)nposti; ++p) ret->occupante[p] = -1; /* tutti i posti vuoti (-1) */
-            #pragma omp for schedule(static)
-            for (unsigned i = 0; i < n; ++i) {
-                const long p = INDICE3(ret->sito[3 * i], ret->sito[3 * i + 1], ret->sito[3 * i + 2], posti1, posti2);
-                #pragma omp atomic write
-                ret->occupante[p] = (int)i;
-            }
-            #pragma omp for reduction(|:doppi) schedule(static)
-            for (unsigned i = 0; i < n; ++i)
-                doppi |= ret->occupante[INDICE3(ret->sito[3 * i], ret->sito[3 * i + 1], ret->sito[3 * i + 2], posti1, posti2)] != (int)i;
+    /* 3. Coordinata = minimo + passo * intero; insieme, parità comune (facce centrate) */
+    for (unsigned i = 0; i < n; ++i) {
+        int somma = 0;
+        for (int k = 0; k < 3; ++k) {
+            const double q = (pos[i][k] - minimo[k]) / ret->passo[k], r = nearbyint(q);  /* q = posizione in passi; nearbyint = intero più vicino */
+            if (fabs(q - r) > 1e-6) fuori_griglia = 1;                      /* fabs = valore assoluto di un double: corpo fuori griglia */
+            ret->sito[3 * i + k] = (int)r;
+            if ((int)r > indice_max[k]) indice_max[k] = (int)r;
+            somma += (int)r;
         }
+        misto |= (somma & 1) != ret->parita;                                /* |= : OR; misto diventa 1 se almeno un corpo ha parità diversa */
+    }
+
+    /* 4. Dimensioni ragionevoli: griglia non enorme rispetto ai corpi, tabella piccola */
+    for (int k = 0; k < 3; ++k) ret->posti[k] = indice_max[k] + 1;
+    const double nposti = (double)ret->posti[0] * ret->posti[1] * ret->posti[2];
+    double nvoci = 1.0;
+    for (int k = 0; k < 3; ++k) nvoci *= 2.0 * floor(raggio / ret->passo[k]) + 1.0;  /* floor = arrotonda per difetto: voci della tabella per asse */
+    const int posti1 = ret->posti[1], posti2 = ret->posti[2];
+    if (fuori_griglia || nposti > 8.0 * n || nvoci > 2e5) scarta = 1;
+    else {
+        /* 6. Mappa posto -> corpo, poi verifica che ogni corpo abbia "vinto" il proprio posto
+              (se due corpi coincidono, il secondo sovrascrive il primo). */
+        ret->occupante = malloc((size_t)nposti * sizeof *ret->occupante);
+        for (long p = 0; p < (long)nposti; ++p) ret->occupante[p] = -1;     /* tutti i posti vuoti (-1) */
+        for (unsigned i = 0; i < n; ++i)
+            ret->occupante[INDICE3(ret->sito[3 * i], ret->sito[3 * i + 1], ret->sito[3 * i + 2], posti1, posti2)] = (int)i;
+        for (unsigned i = 0; i < n; ++i)
+            doppi |= ret->occupante[INDICE3(ret->sito[3 * i], ret->sito[3 * i + 1], ret->sito[3 * i + 2], posti1, posti2)] != (int)i;
     }
     if (scarta || doppi) goto no;                                           /* goto: salta all'etichetta no: (pulizia); non è un reticolo, o due corpi nello stesso posto */
     ret->facce_centrate = !misto;
@@ -285,10 +272,9 @@ static double nbody_reticolo(unsigned n, const reticolo_t *ret, double raggio2, 
             }
 
     /* B. Somme prefisse 3D: pref[a][b][c] = somma di tab su tutti gli indici < a, < b, < c.
-          Servono a sommare tab su un parallelepipedo con 8 letture. Le 4 tabelle in parallelo. */
+          Servono a sommare tab su un parallelepipedo con 8 letture. Seriale: è breve. */
     const int LP1 = lato_tab[1] + 1, LP2 = lato_tab[2] + 1;
     double *pref[4];
-    #pragma omp parallel for schedule(static)
     for (int c = 0; c < 4; ++c) {
         double *s = pref[c] = calloc((long)(lato_tab[0] + 1) * LP1 * LP2, sizeof(double)); /* calloc = memoria azzerata: indice 0 = tutto zero */
         for (int a = 1; a <= lato_tab[0]; ++a)
@@ -300,34 +286,13 @@ static double nbody_reticolo(unsigned n, const reticolo_t *ret, double raggio2, 
                         + s[INDICE3(a - 1, b - 1, z - 1, LP1, LP2)];
     }
 
-    /* C. Reticolo pieno: per ogni corpo, somma di tab sugli spostamenti che restano nel box
-          (un parallelepipedo) = 8 letture. Ogni corpo scrive solo la sua forza: nessuna race.
-          Energia dimezzata: ogni coppia è vista da entrambi i corpi. */
-    double energia = 0.0;
-    #pragma omp parallel for reduction(+:energia) schedule(static)
-    for (unsigned i = 0; i < n; ++i) {
-        int ini[3], fin[3];                                                 /* estremi in indici di tabella (fin escluso) */
-        for (int k = 0; k < 3; ++k) {
-            const int s = ret->sito[3 * i + k];
-            ini[k] = (s < portata[k] ? -s : -portata[k]) + portata[k];      /* spostamento minimo che resta nel box */
-            fin[k] = (ret->posti[k] - 1 - s < portata[k] ? ret->posti[k] - 1 - s : portata[k]) + portata[k] + 1;  /* massimo, +1 */
-        }
-        double somma[4];
-        for (int c = 0; c < 4; ++c) {
-            const double *s = pref[c];
-            somma[c] = s[INDICE3(fin[0], fin[1], fin[2], LP1, LP2)]
-                 - s[INDICE3(ini[0], fin[1], fin[2], LP1, LP2)] - s[INDICE3(fin[0], ini[1], fin[2], LP1, LP2)] - s[INDICE3(fin[0], fin[1], ini[2], LP1, LP2)]
-                 + s[INDICE3(ini[0], ini[1], fin[2], LP1, LP2)] + s[INDICE3(ini[0], fin[1], ini[2], LP1, LP2)] + s[INDICE3(fin[0], ini[1], ini[2], LP1, LP2)]
-                 - s[INDICE3(ini[0], ini[1], ini[2], LP1, LP2)];
-        }
-        forze[i][0] = somma[0]; forze[i][1] = somma[1]; forze[i][2] = somma[2];
-        energia += 0.5 * somma[3];
-    }
-
-    /* D. Buchi: ogni posto vuoto toglie il suo contributo ai corpi entro il cutoff.
-          In parallelo sui PIANI x dei corpi colpiti (non sui buchi): ogni piano è di
-          un solo thread, quindi ogni corpo è scritto da un solo thread. Niente race e
-          niente copia privata delle forze (la reduction su forze[:n] costava ~3 ms).
+    /* C+D. L'unica regione parallela, sui PIANI x: ogni piano è di un solo thread, quindi ogni
+          corpo è scritto da un solo thread (niente race, niente copie private delle forze).
+          Per ogni corpo del piano px:
+          C. forza come se il reticolo fosse pieno: somma di tab sugli spostamenti che restano
+             nel box, che sono un parallelepipedo = 8 letture per tabella;
+          D. meno i contributi dei buchi che il corpo "vedeva".
+          Energia dimezzata: ogni coppia è vista da entrambi i corpi.
           spost è ordinato per a: per un buco in hx, gli spostamenti che colpiscono il
           piano px hanno a = hx - px e sono contigui, da inizio_a[a] a inizio_a[a+1]. */
     int *inizio_a = malloc((lato_tab[0] + 1) * sizeof *inizio_a);           /* malloc: inizio_a[a] = primo spostamento con quel valore di a */
@@ -335,8 +300,33 @@ static double nbody_reticolo(unsigned n, const reticolo_t *ret, double raggio2, 
         while (o < nspost && spost[4 * o] + portata[0] < a) ++o;
         inizio_a[a] = o;
     }
+    double energia = 0.0;
     #pragma omp parallel for reduction(+:energia) schedule(dynamic, 1)
     for (int px = 0; px < posti0; ++px) {
+        /* C. Reticolo pieno, per i corpi del piano px */
+        for (int py = 0; py < posti1; ++py)
+            for (int pz = 0; pz < posti2; ++pz) {
+                const int i = ret->occupante[INDICE3(px, py, pz, posti1, posti2)];
+                if (i < 0) continue;                                        /* posto vuoto */
+                const int s[3] = {px, py, pz};                              /* posto del corpo i */
+                int ini[3], fin[3];                                         /* estremi in indici di tabella (fin escluso) */
+                for (int k = 0; k < 3; ++k) {
+                    ini[k] = (s[k] < portata[k] ? -s[k] : -portata[k]) + portata[k];  /* spostamento minimo che resta nel box */
+                    fin[k] = (ret->posti[k] - 1 - s[k] < portata[k] ? ret->posti[k] - 1 - s[k] : portata[k]) + portata[k] + 1;  /* massimo, +1 */
+                }
+                double somma[4];
+                for (int c = 0; c < 4; ++c) {
+                    const double *p = pref[c];
+                    somma[c] = p[INDICE3(fin[0], fin[1], fin[2], LP1, LP2)]
+                         - p[INDICE3(ini[0], fin[1], fin[2], LP1, LP2)] - p[INDICE3(fin[0], ini[1], fin[2], LP1, LP2)] - p[INDICE3(fin[0], fin[1], ini[2], LP1, LP2)]
+                         + p[INDICE3(ini[0], ini[1], fin[2], LP1, LP2)] + p[INDICE3(ini[0], fin[1], ini[2], LP1, LP2)] + p[INDICE3(fin[0], ini[1], ini[2], LP1, LP2)]
+                         - p[INDICE3(ini[0], ini[1], ini[2], LP1, LP2)];
+                }
+                forze[i][0] = somma[0]; forze[i][1] = somma[1]; forze[i][2] = somma[2];
+                energia += 0.5 * somma[3];
+            }
+
+        /* D. Buchi: ogni posto vuoto toglie il suo contributo ai corpi del piano px entro il cutoff */
         for (long nb = 0; nb < ret->nbuchi; ++nb) {
             const int *buco = ret->buchi + 3 * nb;                          /* il buco */
             const int a = buco[0] - px;
@@ -364,11 +354,10 @@ static double nbody_reticolo(unsigned n, const reticolo_t *ret, double raggio2, 
 double student_nbody(unsigned ncorpi, double (*pos)[3], double raggio2, double (*forze)[3])
 {
     /* Confini del dominio (minimo e massimo per asse), calcolati una volta sola per i due percorsi.
-       È la prima regione parallela: qui libgomp crea i thread. */
+       Seriale: è una passata veloce sui dati. */
     double minimo[3], massimo[3];
     for (int k = 0; k < 3; ++k) minimo[k] = massimo[k] = pos[0][k];         /* si parte dal primo corpo */
-    #pragma omp parallel for reduction(min:minimo[:3]) reduction(max:massimo[:3]) schedule(static)
-    for (unsigned i = 1; i < ncorpi; ++i)                                   /* ogni thread: min/max della sua parte */
+    for (unsigned i = 1; i < ncorpi; ++i)
         for (int k = 0; k < 3; ++k) {
             if (pos[i][k] < minimo[k]) minimo[k] = pos[i][k];
             if (pos[i][k] > massimo[k]) massimo[k] = pos[i][k];
