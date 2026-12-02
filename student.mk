@@ -4,5 +4,5 @@
 CFLAGS += -O3 -march=native -ffast-math -fno-math-errno -fno-trapping-math -fvect-cost-model=very-cheap -fsimd-cost-model=unlimited
 # CPPFLAGS += -DMY_OPTION=1
 # LDFLAGS += -L/path/to/libraries
-# LDLIBS += -lmy_library
+# fftw3: usata per il percorso rapido su input a reticolo regolare (vedi student.c)
 # Command-line assignments take precedence, e.g. make CFLAGS="-O2 -Wall".
