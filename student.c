@@ -4,7 +4,7 @@
 #include <omp.h>
 
 /*
- * Calcolo di forze ed energia tra corpi entro il cutoff, con due percorsi:
+ * Calcolo di forze ed energia tra corpi entro il cutoff, con due percorsi  :
  *
  *  1. CASO GENERALE (nbody_celle): griglia di celle + SIMD.
  *     Si divide lo spazio in celle, si riordinano i corpi cella per cella e
