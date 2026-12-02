@@ -23,13 +23,13 @@
 static double nbody_celle(unsigned n, double (*pos)[3], double raggio2, double (*forze)[3],
                           const double minimo[3], const double massimo[3])
 {
-    const double raggio = sqrt(raggio2);                                    /* cutoff come distanza (≈ 31,6) */
+    const double raggio = sqrt(raggio2);                                    /* sqrt = radice quadrata: il cutoff come distanza (≈ 31,6) */
 
     /* --- Passo 1: confini del dominio, già calcolati in student_nbody --- */
 
     /* --- Passo 2: dimensione delle celle, scelta in base alla densità --- */
     double volume = 1.0;
-    for (int k = 0; k < 3; ++k) volume *= fmax(massimo[k] - minimo[k], raggio);  /* volume del dominio (mai zero) */
+    for (int k = 0; k < 3; ++k) volume *= fmax(massimo[k] - minimo[k], raggio); /* fmax(a, b) = il maggiore dei due: lato mai sotto il cutoff, volume mai zero */
     const double densita = n * raggio2 * raggio / volume;                   /* corpi medi in un cubo di lato = cutoff */
     const int suddiv = densita < 40 ? 1 : densita < 250 ? 2 : densita < 600 ? 3 : 4;  /* dati densi -> celle più piccole */
     double lato = raggio / suddiv;                                          /* lato della cella */
@@ -40,20 +40,20 @@ static double nbody_celle(unsigned n, double (*pos)[3], double raggio2, double (
         if (tot <= 2.0 * n + 64) break;                                     /* al massimo ~2 celle per corpo */
         lato *= 1.25;
     }
-    const int portata = (int)ceil(raggio / lato);                           /* celle da guardare per lato */
+    const int portata = (int)ceil(raggio / lato);                           /* ceil = arrotonda per eccesso: celle da guardare per lato */
     const int ncelle = ncelle_asse[0] * ncelle_asse[1] * ncelle_asse[2];
 
     /* --- Passo 3: cella di ogni corpo e riordino cella per cella (counting sort) --- */
-    int *cella_di = malloc(n * sizeof *cella_di);                           /* cella di ogni corpo, ordine del file */
-    int *inizio = calloc(ncelle + 1, sizeof *inizio);                       /* inizio[c] = dove inizia la cella c */
+    int *cella_di = malloc(n * sizeof *cella_di);                           /* malloc = chiede memoria (non azzerata): cella di ogni corpo, ordine del file */
+    int *inizio = calloc(ncelle + 1, sizeof *inizio);                       /* calloc = chiede memoria già azzerata: inizio[c] = dove inizia la cella c */
     #pragma omp parallel for schedule(static)
     for (unsigned i = 0; i < n; ++i) {                                      /* ogni corpo è indipendente */
-        int cx = (int)((pos[i][0] - minimo[0]) / lato), cy = (int)((pos[i][1] - minimo[1]) / lato);
+        int cx = (int)((pos[i][0] - minimo[0]) / lato), cy = (int)((pos[i][1] - minimo[1]) / lato); /* (int) tronca la parte decimale: indice della cella su x e y */
         int cz = (int)((pos[i][2] - minimo[2]) / lato);
         cella_di[i] = (cx * ncelle_asse[1] + cy) * ncelle_asse[2] + cz;     /* celle numerate per x, poi y, poi z */
     }
     int *rango = malloc(n * sizeof *rango);                                 /* posizione del corpo dentro la sua cella */
-    for (unsigned i = 0; i < n; ++i) rango[i] = inizio[cella_di[i] + 1]++;  /* conteggio per cella (seriale: contatori condivisi) */
+    for (unsigned i = 0; i < n; ++i) rango[i] = inizio[cella_di[i] + 1]++;  /* x++ restituisce il valore PRIMA di incrementare: rango = corpi già visti nella cella */
     for (int c = 0; c < ncelle; ++c) inizio[c + 1] += inizio[c];            /* conteggi -> posizioni di inizio */
     double *X = malloc(n * sizeof *X), *Y = malloc(n * sizeof *Y), *Z = malloc(n * sizeof *Z);
     unsigned *originale = malloc(n * sizeof *originale);                    /* originale[q] = indice nel file del corpo q */
@@ -70,10 +70,10 @@ static double nbody_celle(unsigned n, double (*pos)[3], double raggio2, double (
     double energia = 0.0;
     #pragma omp parallel for reduction(+:energia) reduction(+:FX[:n], FY[:n], FZ[:n]) schedule(dynamic, 32)
     for (unsigned i = 0; i < n; ++i) {                                      /* dynamic: i corpi hanno vicini diversi */
-        const int c = cella_ord[i], cz = c % ncelle_asse[2], cy = (c / ncelle_asse[2]) % ncelle_asse[1], cx = c / (ncelle_asse[1] * ncelle_asse[2]);
+        const int c = cella_ord[i], cz = c % ncelle_asse[2], cy = (c / ncelle_asse[2]) % ncelle_asse[1], cx = c / (ncelle_asse[1] * ncelle_asse[2]); /* % = resto della divisione, / tra interi = quoziente: da numero di cella a (cx, cy, cz) */
         const double xi = X[i], yi = Y[i], zi = Z[i];
         double fxi = 0.0, fyi = 0.0, fzi = 0.0, ei = 0.0;                   /* accumulatori del corpo i */
-        const double *restrict xs = X, *restrict ys = Y, *restrict zs = Z;  /* restrict: array senza sovrapposizioni */
+        const double *restrict xs = X, *restrict ys = Y, *restrict zs = Z;  /* restrict: promessa al compilatore che gli array non si sovrappongono (serve al SIMD) */
         double *restrict fxs = FX, *restrict fys = FY, *restrict fzs = FZ;
         for (int ox = 0; ox <= portata; ++ox) {                             /* solo celle "in avanti": ogni coppia una volta */
             const int x = cx + ox;
@@ -81,10 +81,10 @@ static double nbody_celle(unsigned n, double (*pos)[3], double raggio2, double (
             for (int oy = (ox == 0 ? 0 : -portata); oy <= portata; ++oy) {
                 const int y = cy + oy;
                 if (y < 0 || y >= ncelle_asse[1]) continue;
-                const int ax = ox > 1 ? ox - 1 : 0, ay = abs(oy) > 1 ? abs(oy) - 1 : 0;
+                const int ax = ox > 1 ? ox - 1 : 0, ay = abs(oy) > 1 ? abs(oy) - 1 : 0; /* abs = valore assoluto (intero); x ? a : b = se x allora a, altrimenti b */
                 const double resto = raggio2 - (ax * lato) * (ax * lato) - (ay * lato) * (ay * lato);
                 if (resto < 0.0) continue;                                  /* colonna sicuramente fuori dal cutoff */
-                int oz = (int)(sqrt(resto) / lato) + 1;                     /* celle necessarie lungo z */
+                int oz = (int)(sqrt(resto) / lato) + 1;                     /* sqrt = radice; (int) tronca: celle necessarie lungo z */
                 if (oz > portata) oz = portata;
                 int z0 = (ox == 0 && oy == 0) ? cz : cz - oz, z1 = cz + oz;
                 if (z0 < 0) z0 = 0;
@@ -97,9 +97,9 @@ static double nbody_celle(unsigned n, double (*pos)[3], double raggio2, double (
                 for (unsigned j = j0; j < j1; ++j) {                        /* ciclo senza if: 4-8 coppie per istruzione */
                     const double dx = xi - xs[j], dy = yi - ys[j], dz = zi - zs[j];
                     const double d2 = dx * dx + dy * dy + dz * dz;          /* distanza al quadrato (Pitagora) */
-                    const int dentro = d2 <= raggio2;                       /* maschera: 1 entro il cutoff, 0 fuori */
+                    const int dentro = d2 <= raggio2;                       /* un confronto in C vale 1 (vero) o 0 (falso): maschera entro/fuori cutoff */
                     const double r2 = dentro ? d2 : 1.0;                    /* valore innocuo per le coppie lontane */
-                    double inv_d = 1.0f / sqrtf((float)r2);                 /* 1/d: stima veloce in float */
+                    double inv_d = 1.0f / sqrtf((float)r2);                 /* sqrtf = radice in float; (float) converte; 1.0f = costante float: stima veloce di 1/d */
                     inv_d = inv_d * (1.5 - 0.5 * r2 * inv_d * inv_d);       /* un passo di Newton: precisione double */
                     const double inv_d3 = dentro ? inv_d * inv_d * inv_d : 0.0;  /* 1/d^3, oppure 0 se fuori */
                     const double fx = -dx * inv_d3, fy = -dy * inv_d3, fz = -dz * inv_d3;
@@ -118,7 +118,7 @@ static double nbody_celle(unsigned n, double (*pos)[3], double raggio2, double (
     for (unsigned q = 0; q < n; ++q) {
         forze[originale[q]][0] = FX[q]; forze[originale[q]][1] = FY[q]; forze[originale[q]][2] = FZ[q];
     }
-    free(cella_di); free(inizio); free(X); free(Y); free(Z); free(originale); free(cella_ord); free(rango);
+    free(cella_di); free(inizio); free(X); free(Y); free(Z); free(originale); free(cella_ord); free(rango); /* free = restituisce la memoria chiesta con malloc/calloc */
     free(FX); free(FY); free(FZ);
     return energia;
 }
@@ -126,7 +126,7 @@ static double nbody_celle(unsigned n, double (*pos)[3], double raggio2, double (
 /* ======================================================================
  * PERCORSO 2: RETICOLO QUASI PIENO ("pieno meno buchi")
  * ====================================================================== */
-#define INDICE3(a, b, c, ny, nz) (((long)(a) * (ny) + (b)) * (nz) + (c))    /* indice 3D -> indice 1D */
+#define INDICE3(a, b, c, ny, nz) (((long)(a) * (ny) + (b)) * (nz) + (c))    /* #define = macro, il testo viene sostituito prima di compilare; (long) evita overflow: indice 3D -> 1D */
 
 typedef struct {
     int *sito;                                                              /* sito[3*i + k]: indice intero del corpo i sull'asse k */
@@ -144,7 +144,7 @@ static double mcd(double a, double b, double tolleranza)
 {
     if (a < b) { double t = a; a = b; b = t; }                              /* a >= b */
     while (b > tolleranza) {
-        double r = fmod(a, b);                                              /* resto della divisione */
+        double r = fmod(a, b);                                              /* fmod = resto della divisione tra numeri con la virgola */
         if (b - r <= tolleranza) r = 0.0;                                   /* quasi divisibile: resto zero */
         a = b; b = r;
     }
@@ -167,7 +167,7 @@ static int rileva_reticolo(unsigned n, double (*pos)[3], double raggio2, reticol
         const double tolleranza = 1e-7 * (massimo[k] - minimo[k] + 1.0);    /* tolleranza per gli arrotondamenti */
         double passo_stimato = 0.0;
         for (unsigned s = 0; s < ncamp; ++s) {
-            const double d = pos[(unsigned long)s * n / ncamp][k] - minimo[k];  /* corpi sparsi nel file */
+            const double d = pos[(unsigned long)s * n / ncamp][k] - minimo[k]; /* (unsigned long): s * n calcolato su 64 bit, senza overflow; corpi sparsi nel file */
             if (d > tolleranza) passo_stimato = (passo_stimato == 0.0) ? d : mcd(passo_stimato, d, tolleranza);
         }
         if (passo_stimato == 0.0) passo_stimato = 1.0;                      /* asse "piatto" nel campione */
@@ -183,10 +183,10 @@ static int rileva_reticolo(unsigned n, double (*pos)[3], double raggio2, reticol
     int posti1 = 0, posti2 = 0;
     {   /* parità del corpo 0, calcolata prima per controllare la parità nello stesso ciclo del passo 3 */
         int somma = 0;
-        for (int k = 0; k < 3; ++k) somma += (int)nearbyint((pos[0][k] - minimo[k]) / ret->passo[k]);
-        ret->parita = somma & 1;
+        for (int k = 0; k < 3; ++k) somma += (int)nearbyint((pos[0][k] - minimo[k]) / ret->passo[k]); /* nearbyint = arrotonda all'intero più vicino */
+        ret->parita = somma & 1;                                            /* & 1 = ultimo bit: 0 se pari, 1 se dispari */
     }
-    ret->sito = malloc(3 * (size_t)n * sizeof *ret->sito);
+    ret->sito = malloc(3 * (size_t)n * sizeof *ret->sito);                  /* size_t = tipo intero per le dimensioni di memoria (evita overflow di 3 * n) */
     #pragma omp parallel
     {
         /* 3. Coordinata = minimo + passo * intero; insieme, parità comune (facce centrate) */
@@ -194,13 +194,13 @@ static int rileva_reticolo(unsigned n, double (*pos)[3], double raggio2, reticol
         for (unsigned i = 0; i < n; ++i) {
             int somma = 0;
             for (int k = 0; k < 3; ++k) {
-                const double q = (pos[i][k] - minimo[k]) / ret->passo[k], r = nearbyint(q);
-                if (fabs(q - r) > 1e-6) fuori_griglia = 1;                  /* corpo fuori griglia */
+                const double q = (pos[i][k] - minimo[k]) / ret->passo[k], r = nearbyint(q); /* q = posizione in passi; nearbyint = intero più vicino */
+                if (fabs(q - r) > 1e-6) fuori_griglia = 1;                  /* fabs = valore assoluto di un double: corpo fuori griglia */
                 ret->sito[3 * i + k] = (int)r;
                 if ((int)r > indice_max[k]) indice_max[k] = (int)r;
                 somma += (int)r;
             }
-            misto |= (somma & 1) != ret->parita;
+            misto |= (somma & 1) != ret->parita;                            /* |= : OR; misto diventa 1 se almeno un corpo ha parità diversa */
         }
 
         /* 4. Dimensioni ragionevoli: griglia non enorme rispetto ai corpi, tabella piccola */
@@ -209,7 +209,7 @@ static int rileva_reticolo(unsigned n, double (*pos)[3], double raggio2, reticol
             for (int k = 0; k < 3; ++k) ret->posti[k] = indice_max[k] + 1;
             nposti = (double)ret->posti[0] * ret->posti[1] * ret->posti[2];
             double nvoci = 1.0;
-            for (int k = 0; k < 3; ++k) nvoci *= 2.0 * floor(raggio / ret->passo[k]) + 1.0;
+            for (int k = 0; k < 3; ++k) nvoci *= 2.0 * floor(raggio / ret->passo[k]) + 1.0; /* floor = arrotonda per difetto: voci della tabella per asse */
             posti1 = ret->posti[1]; posti2 = ret->posti[2];
             if (fuori_griglia || nposti > 8.0 * n || nvoci > 2e5) scarta = 1;
             else ret->occupante = malloc((size_t)nposti * sizeof *ret->occupante);
@@ -219,7 +219,7 @@ static int rileva_reticolo(unsigned n, double (*pos)[3], double raggio2, reticol
             /* 6. Mappa posto -> corpo. Scrittura atomica (niente race se due corpi coincidono),
                   poi verifica che ogni corpo abbia "vinto" il proprio posto. */
             #pragma omp for schedule(static)
-            for (long p = 0; p < (long)nposti; ++p) ret->occupante[p] = -1; /* tutti i posti vuoti */
+            for (long p = 0; p < (long)nposti; ++p) ret->occupante[p] = -1; /* tutti i posti vuoti (-1) */
             #pragma omp for schedule(static)
             for (unsigned i = 0; i < n; ++i) {
                 const long p = INDICE3(ret->sito[3 * i], ret->sito[3 * i + 1], ret->sito[3 * i + 2], posti1, posti2);
@@ -231,7 +231,7 @@ static int rileva_reticolo(unsigned n, double (*pos)[3], double raggio2, reticol
                 doppi |= ret->occupante[INDICE3(ret->sito[3 * i], ret->sito[3 * i + 1], ret->sito[3 * i + 2], posti1, posti2)] != (int)i;
         }
     }
-    if (scarta || doppi) goto no;                                           /* non è un reticolo, o due corpi nello stesso posto */
+    if (scarta || doppi) goto no;                                           /* goto: salta all'etichetta no: (pulizia); non è un reticolo, o due corpi nello stesso posto */
     ret->facce_centrate = !misto;
 
     /* 7. Lista dei posti vuoti attesi; troppi (oltre n/4) -> non conviene.
@@ -241,15 +241,15 @@ static int rileva_reticolo(unsigned n, double (*pos)[3], double raggio2, reticol
     for (int x = 0; x < ret->posti[0]; ++x)
         for (int y = 0; y < posti1; ++y)
             for (int z = 0; z < posti2; ++z) {
-                if (ret->facce_centrate && ((x + y + z) & 1) != ret->parita) continue; /* posto di parità "sbagliata": mai pieno */
+                if (ret->facce_centrate && ((x + y + z) & 1) != ret->parita) continue; /* & 1 = pari/dispari: posto di parità "sbagliata", mai pieno */
                 if (ret->occupante[INDICE3(x, y, z, posti1, posti2)] >= 0) continue;  /* posto occupato */
                 if (ret->nbuchi >= (long)(n / 4)) goto no;                  /* troppi buchi */
-                int *nuovo = ret->buchi + 3 * ret->nbuchi++;
+                int *nuovo = ret->buchi + 3 * ret->nbuchi++;                /* nbuchi++: usa il valore attuale, poi incrementa; nuovo punta alla terna libera */
                 nuovo[0] = x; nuovo[1] = y; nuovo[2] = z;
             }
     return 1;
 
-no:
+no:                                                                         /* etichetta di arrivo dei goto: libera la memoria ed esce */
     free(ret->sito); free(ret->occupante); free(ret->buchi);
     return 0;
 }
@@ -260,7 +260,7 @@ static double nbody_reticolo(unsigned n, const reticolo_t *ret, double raggio2, 
     const int posti0 = ret->posti[0], posti1 = ret->posti[1], posti2 = ret->posti[2];
     const double raggio = sqrt(raggio2);
     int portata[3], lato_tab[3];                                            /* spostamento massimo e lato tabella */
-    for (int k = 0; k < 3; ++k) { portata[k] = (int)floor(raggio / ret->passo[k]); lato_tab[k] = 2 * portata[k] + 1; }
+    for (int k = 0; k < 3; ++k) { portata[k] = (int)floor(raggio / ret->passo[k]); lato_tab[k] = 2 * portata[k] + 1; } /* floor = arrotonda per difetto: spostamento massimo; lato tabella = 2 * portata + 1 */
     const long nvoci = (long)lato_tab[0] * lato_tab[1] * lato_tab[2];
 
     /* A. Tabella: tab[0..2] = forza (x, y, z) e tab[3] = energia di un corpo spostato di (a,b,c).
@@ -268,7 +268,7 @@ static double nbody_reticolo(unsigned n, const reticolo_t *ret, double raggio2, 
           Seriale: poche migliaia di voci. */
     double *tab[4];
     for (int c = 0; c < 4; ++c) tab[c] = calloc(nvoci, sizeof(double));     /* voci a zero = nessun contributo */
-    int *spost = malloc(nvoci * 4 * sizeof *spost), nspost = 0;             /* spost: a, b, c, indice in tabella */
+    int *spost = malloc(nvoci * 4 * sizeof *spost), nspost = 0;             /* malloc: spost[4*o .. 4*o+3] = a, b, c, indice in tabella */
     for (int a = -portata[0]; a <= portata[0]; ++a)
         for (int b = -portata[1]; b <= portata[1]; ++b)
             for (int c = -portata[2]; c <= portata[2]; ++c) {
@@ -290,7 +290,7 @@ static double nbody_reticolo(unsigned n, const reticolo_t *ret, double raggio2, 
     double *pref[4];
     #pragma omp parallel for schedule(static)
     for (int c = 0; c < 4; ++c) {
-        double *s = pref[c] = calloc((long)(lato_tab[0] + 1) * LP1 * LP2, sizeof(double));  /* indice 0 = tutto zero */
+        double *s = pref[c] = calloc((long)(lato_tab[0] + 1) * LP1 * LP2, sizeof(double)); /* calloc = memoria azzerata: indice 0 = tutto zero */
         for (int a = 1; a <= lato_tab[0]; ++a)
             for (int b = 1; b < LP1; ++b)
                 for (int z = 1; z < LP2; ++z)                               /* inclusione-esclusione */
@@ -330,7 +330,7 @@ static double nbody_reticolo(unsigned n, const reticolo_t *ret, double raggio2, 
           niente copia privata delle forze (la reduction su forze[:n] costava ~3 ms).
           spost è ordinato per a: per un buco in hx, gli spostamenti che colpiscono il
           piano px hanno a = hx - px e sono contigui, da inizio_a[a] a inizio_a[a+1]. */
-    int *inizio_a = malloc((lato_tab[0] + 1) * sizeof *inizio_a);
+    int *inizio_a = malloc((lato_tab[0] + 1) * sizeof *inizio_a);           /* malloc: inizio_a[a] = primo spostamento con quel valore di a */
     for (int a = 0, o = 0; a <= lato_tab[0]; ++a) {
         while (o < nspost && spost[4 * o] + portata[0] < a) ++o;
         inizio_a[a] = o;
